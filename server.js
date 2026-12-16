@@ -387,6 +387,58 @@ app.get("/checkout-cancel", (_req, res) => {
 });
 
 /* ---------------------------------------------------------------------
+   WhatsApp senders. Green API is used when GREENAPI_ID_INSTANCE and
+   GREENAPI_API_TOKEN are set; otherwise Twilio if TWILIO_* are set.
+   A failed send is logged and never breaks the payment flow.
+--------------------------------------------------------------------- */
+const splitNumbers = (v) => String(v || "").split(",").map((x) => x.trim()).filter(Boolean);
+
+// "+65 9123 4567" -> "6591234567@c.us"; a value that already has "@" (a group id) is kept.
+function greenChatId(raw) {
+  const v = String(raw).trim();
+  if (v.includes("@")) return v;
+  return `${v.replace(/\D/g, "")}@c.us`;
+}
+
+function whatsappProvider() {
+  const id = process.env.GREENAPI_ID_INSTANCE;
+  const token = process.env.GREENAPI_API_TOKEN;
+  if (id && token) {
+    const base = (process.env.GREENAPI_API_URL || "https://api.green-api.com").replace(/\/+$/, "");
+    return {
+      name: "greenapi",
+      async send(to, message) {
+        try {
+          const r = await fetch(`${base}/waInstance${id}/sendMessage/${token}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ chatId: greenChatId(to), message }),
+          });
+          if (!r.ok) console.error(`Green API WhatsApp send failed: HTTP ${r.status} ${(await r.text()).slice(0, 200)}`);
+        } catch (e) {
+          console.error("Green API WhatsApp send failed:", e.message);
+        }
+      },
+    };
+  }
+  if (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN) {
+    return {
+      name: "twilio",
+      async send(to, body) {
+        try {
+          const { default: twilioLib } = await import("twilio");
+          const client = twilioLib(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
+          await client.messages.create({ from: `whatsapp:${process.env.TWILIO_WHATSAPP_FROM}`, to: `whatsapp:${to}`, body });
+        } catch (e) {
+          console.error("WhatsApp send failed:", e.message);
+        }
+      },
+    };
+  }
+  return null;
+}
+
+/* ---------------------------------------------------------------------
    Notifications — fill in your real credentials in .env. Each block is
    independently optional: if the relevant env vars are missing, that
    channel is just skipped (logged, not thrown).
@@ -395,32 +447,15 @@ async function notifyOnPayment({ amountCents, metadata }) {
   const total = (amountCents / 100).toFixed(2);
   const { table, customerEmail, items } = metadata || {};
 
-  // --- WhatsApp via Twilio ---------------------------------------------
-  if (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN) {
-    try {
-      const { default: twilioLib } = await import("twilio");
-      const client = twilioLib(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
-      const from = `whatsapp:${process.env.TWILIO_WHATSAPP_FROM}`;
-
-      if (process.env.MERCHANT_WHATSAPP_NUMBER) {
-        await client.messages.create({
-          from,
-          to: `whatsapp:${process.env.MERCHANT_WHATSAPP_NUMBER}`,
-          body: `New order paid${table ? ` — Table ${table}` : ""} — $${total}\n${items || ""}`,
-        });
-      }
-      if (process.env.SUPPLIER_WHATSAPP_NUMBER) {
-        await client.messages.create({
-          from,
-          to: `whatsapp:${process.env.SUPPLIER_WHATSAPP_NUMBER}`,
-          body: `Restock check: ${items || "(no item detail)"}`,
-        });
-      }
-    } catch (e) {
-      console.error("WhatsApp send failed:", e.message);
-    }
+  // --- WhatsApp: Green API (preferred) or Twilio ------------------------
+  const wa = whatsappProvider();
+  if (wa) {
+    const merchantMsg = `New order paid${table ? ` — Table ${table}` : ""} — $${total}\n${items || ""}`;
+    const supplierMsg = `Restock check: ${items || "(no item detail)"}`;
+    for (const to of splitNumbers(process.env.MERCHANT_WHATSAPP_NUMBER)) await wa.send(to, merchantMsg);
+    for (const to of splitNumbers(process.env.SUPPLIER_WHATSAPP_NUMBER)) await wa.send(to, supplierMsg);
   } else {
-    console.log("[skipped] WhatsApp not configured (TWILIO_* env vars missing)");
+    console.log("[skipped] WhatsApp not configured (set GREENAPI_ID_INSTANCE + GREENAPI_API_TOKEN, or TWILIO_* env vars)");
   }
 
   // --- Email via Resend --------------------------------------------------
