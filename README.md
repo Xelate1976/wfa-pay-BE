@@ -166,10 +166,24 @@ notification channel is just skipped (logged, not thrown).
 
 ### WhatsApp: Green API (preferred) or Twilio
 
-The backend sends WhatsApp through [Green API](https://green-api.com) when
-`GREENAPI_ID_INSTANCE` and `GREENAPI_API_TOKEN` are set, and falls back to
-Twilio only if those are missing. With neither, WhatsApp is skipped and
-logged.
+The backend sends WhatsApp through [Green API](https://green-api.com). Two
+ways to set it up; settings saved in the app win over environment variables,
+and Twilio is used only if neither is set. With nothing set, WhatsApp is
+skipped and logged.
+
+**A. In the app (easiest): Merchant → WhatsApp.** Enter the Green API
+instance ID, token, optional API URL, and the merchant / supplier numbers,
+then press **Send test message**. The token is encrypted on the server
+(AES-256-GCM) and never shown again, only its last four characters. This
+screen is protected by an admin key, not the browser PIN. Set these two on
+the backend first (each 16+ random characters):
+
+| Variable | Purpose |
+| --- | --- |
+| `ADMIN_API_KEY` | You type this into Merchant → WhatsApp to unlock it. Admin routes refuse everything if it isn't set |
+| `CONFIG_ENCRYPTION_KEY` | Encrypts the saved token. Back it up: if it is lost, re-enter the token |
+
+**B. Environment variables (fallback):**
 
 | Variable | Value |
 | --- | --- |
@@ -185,9 +199,7 @@ converted to Green API's `6591234567@c.us` form; a group id ending in
 `@g.us` is passed through as is. A failed send is logged
 (`Green API WhatsApp send failed: HTTP …`) and never blocks the order.
 
-Add these on Render → Environment (or Cloud Run → Variables & Secrets):
-`GREENAPI_ID_INSTANCE`, `GREENAPI_API_TOKEN`, `GREENAPI_API_URL`,
-`MERCHANT_WHATSAPP_NUMBER`, `SUPPLIER_WHATSAPP_NUMBER`,
+Other variables on Render → Environment (or Cloud Run → Variables & Secrets):
 `RESEND_API_KEY`, `RECEIPT_FROM_EMAIL`. For Twilio instead:
 `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WHATSAPP_FROM`.
 
@@ -215,6 +227,7 @@ better fix; see the frontend README's content specs.
 | `POST /orders/seed` | One-time demo history load, guarded against overwriting real orders |
 | `GET /notifications`, `POST /notifications` | Shared WhatsApp/email activity log |
 | `GET /store/:key`, `POST /store/:key` | Generic storage for the menu, tables, outlets, banners, and GST/service charge settings (key `wfa-tax-settings`) |
+| `GET/PUT/DELETE /admin/whatsapp-config`, `POST /admin/whatsapp-config/test` | Saved WhatsApp (Green API) settings. Need the `x-admin-key` header |
 
 ## Before relying on this for real
 

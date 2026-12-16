@@ -22,6 +22,7 @@
  * see README.md for what to change before going live.
  * -----------------------------------------------------------------------
  */
+import crypto from "node:crypto";
 import express from "express";
 import cors from "cors";
 import Stripe from "stripe";
@@ -387,10 +388,61 @@ app.get("/checkout-cancel", (_req, res) => {
 });
 
 /* ---------------------------------------------------------------------
-   WhatsApp senders. Green API is used when GREENAPI_ID_INSTANCE and
-   GREENAPI_API_TOKEN are set; otherwise Twilio if TWILIO_* are set.
+   WhatsApp — Green API.
+
+   Set it up in the app (Merchant → WhatsApp) or with environment
+   variables. Settings saved in the app win; the env vars
+   (GREENAPI_ID_INSTANCE, GREENAPI_API_TOKEN, GREENAPI_API_URL,
+   MERCHANT_WHATSAPP_NUMBER, SUPPLIER_WHATSAPP_NUMBER) are the fallback,
+   and Twilio (TWILIO_*) is used only if neither is set.
+
+   The Green API token is encrypted (AES-256-GCM) with
+   CONFIG_ENCRYPTION_KEY before it touches the database and is never
+   sent back to a browser — the app only sees a masked hint. The admin
+   endpoints need ADMIN_API_KEY and refuse everything if it isn't set.
    A failed send is logged and never breaks the payment flow.
 --------------------------------------------------------------------- */
+const memAppConfigs = {}; // fallback when Firestore isn't available
+
+function configKey() {
+  const raw = process.env.CONFIG_ENCRYPTION_KEY || process.env.PAYMENT_CONFIG_KEY;
+  if (!raw || raw.length < 16) return null;
+  return crypto.createHash("sha256").update(raw).digest();
+}
+function encryptSecret(plain) {
+  const key = configKey();
+  if (!key) throw new Error("CONFIG_ENCRYPTION_KEY (16+ characters) is not set on the backend, so the token can't be stored safely.");
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const ct = Buffer.concat([c.update(String(plain), "utf8"), c.final()]);
+  return [iv, c.getAuthTag(), ct].map((x) => x.toString("base64")).join(".");
+}
+function decryptSecret(blob) {
+  const key = configKey();
+  if (!key) throw new Error("CONFIG_ENCRYPTION_KEY is not set, so saved settings can't be read.");
+  const [iv, tag, ct] = String(blob).split(".").map((x) => Buffer.from(x, "base64"));
+  const d = crypto.createDecipheriv("aes-256-gcm", key, iv);
+  d.setAuthTag(tag);
+  return Buffer.concat([d.update(ct), d.final()]).toString("utf8");
+}
+const hint = (v) => (v ? `••••${String(v).slice(-4)}` : "");
+
+async function loadAppConfig(name) {
+  if (db) {
+    const d = await db.collection("appConfigs").doc(name).get();
+    return d.exists ? d.data() : null;
+  }
+  return memAppConfigs[name] || null;
+}
+async function saveAppConfig(name, data) {
+  if (db) await db.collection("appConfigs").doc(name).set(data);
+  else memAppConfigs[name] = data;
+}
+async function deleteAppConfig(name) {
+  if (db) await db.collection("appConfigs").doc(name).delete();
+  else delete memAppConfigs[name];
+}
+
 const splitNumbers = (v) => String(v || "").split(",").map((x) => x.trim()).filter(Boolean);
 
 // "+65 9123 4567" -> "6591234567@c.us"; a value that already has "@" (a group id) is kept.
@@ -400,30 +452,66 @@ function greenChatId(raw) {
   return `${v.replace(/\D/g, "")}@c.us`;
 }
 
-function whatsappProvider() {
+function greenSender({ id, token, base }) {
+  const root = (base || "https://api.green-api.com").replace(/\/+$/, "");
+  const sendRaw = async (to, message) => {
+    const r = await fetch(`${root}/waInstance${id}/sendMessage/${token}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chatId: greenChatId(to), message }),
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status} ${(await r.text()).slice(0, 200)}`);
+  };
+  return {
+    name: "greenapi",
+    sendRaw,
+    async send(to, message) {
+      try { await sendRaw(to, message); } catch (e) { console.error("Green API WhatsApp send failed:", e.message); }
+    },
+    // "authorized" means the WhatsApp account is linked and ready to send.
+    async state() {
+      const r = await fetch(`${root}/waInstance${id}/getStateInstance/${token}`);
+      if (!r.ok) throw new Error(`HTTP ${r.status} ${(await r.text()).slice(0, 200)}`);
+      return (await r.json()).stateInstance || "unknown";
+    },
+  };
+}
+
+let waSaved = { at: 0, doc: null };
+const invalidateWhatsapp = () => { waSaved = { at: 0, doc: null }; };
+async function loadSavedWhatsapp() {
+  if (Date.now() - waSaved.at < 15000) return waSaved.doc;
+  const doc = await loadAppConfig("whatsapp");
+  waSaved = { at: Date.now(), doc };
+  return doc;
+}
+
+async function whatsappProvider() {
+  const saved = await loadSavedWhatsapp().catch(() => null);
+  if (saved && saved.enabled !== false) {
+    try {
+      const sender = greenSender({ id: decryptSecret(saved.idInstance), token: decryptSecret(saved.apiToken), base: saved.apiUrl });
+      return { ...sender, source: "saved", merchantNumbers: splitNumbers(saved.merchantNumbers), supplierNumbers: splitNumbers(saved.supplierNumbers) };
+    } catch (e) {
+      console.error("Saved WhatsApp settings can't be used, falling back to environment variables:", e.message);
+    }
+  }
   const id = process.env.GREENAPI_ID_INSTANCE;
   const token = process.env.GREENAPI_API_TOKEN;
   if (id && token) {
-    const base = (process.env.GREENAPI_API_URL || "https://api.green-api.com").replace(/\/+$/, "");
     return {
-      name: "greenapi",
-      async send(to, message) {
-        try {
-          const r = await fetch(`${base}/waInstance${id}/sendMessage/${token}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ chatId: greenChatId(to), message }),
-          });
-          if (!r.ok) console.error(`Green API WhatsApp send failed: HTTP ${r.status} ${(await r.text()).slice(0, 200)}`);
-        } catch (e) {
-          console.error("Green API WhatsApp send failed:", e.message);
-        }
-      },
+      ...greenSender({ id, token, base: process.env.GREENAPI_API_URL }),
+      source: "env",
+      merchantNumbers: splitNumbers(process.env.MERCHANT_WHATSAPP_NUMBER),
+      supplierNumbers: splitNumbers(process.env.SUPPLIER_WHATSAPP_NUMBER),
     };
   }
   if (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN) {
     return {
       name: "twilio",
+      source: "env",
+      merchantNumbers: splitNumbers(process.env.MERCHANT_WHATSAPP_NUMBER),
+      supplierNumbers: splitNumbers(process.env.SUPPLIER_WHATSAPP_NUMBER),
       async send(to, body) {
         try {
           const { default: twilioLib } = await import("twilio");
@@ -438,24 +526,113 @@ function whatsappProvider() {
   return null;
 }
 
-/* ---------------------------------------------------------------------
-   Notifications — fill in your real credentials in .env. Each block is
-   independently optional: if the relevant env vars are missing, that
-   channel is just skipped (logged, not thrown).
---------------------------------------------------------------------- */
+/* ---- admin endpoints for the in-app WhatsApp settings ---- */
+const adminFails = new Map(); // ip -> { n, until }
+function requireAdmin(req, res, next) {
+  const want = process.env.ADMIN_API_KEY;
+  if (!want || want.length < 16) return res.status(503).json({ error: "ADMIN_API_KEY (16+ characters) is not set on the backend." });
+  const ip = req.ip || "?";
+  const f = adminFails.get(ip);
+  if (f && f.n >= 10 && Date.now() < f.until) return res.status(429).json({ error: "Too many wrong keys. Try again in a few minutes." });
+  const a = Buffer.from(String(req.headers["x-admin-key"] || "")), b = Buffer.from(want);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    adminFails.set(ip, { n: (f && Date.now() < f.until ? f.n : 0) + 1, until: Date.now() + 10 * 60 * 1000 });
+    return res.status(401).json({ error: "Wrong admin key." });
+  }
+  adminFails.delete(ip);
+  next();
+}
+
+const NUMBER_LIST = /^[+\d\s()\-@.,cgus]{0,400}$/;
+const publicWhatsapp = (d) => ({
+  enabled: d.enabled !== false,
+  apiUrl: d.apiUrl || "",
+  merchantNumbers: d.merchantNumbers || "",
+  supplierNumbers: d.supplierNumbers || "",
+  hints: d.hints || {},
+  updatedAt: d.updatedAt || null,
+});
+
+app.get("/admin/whatsapp-config", requireAdmin, async (_req, res) => {
+  try {
+    const doc = await loadAppConfig("whatsapp");
+    res.json({
+      encryptionReady: !!configKey(),
+      saved: doc ? publicWhatsapp(doc) : null,
+      envFallback: !!((process.env.GREENAPI_ID_INSTANCE && process.env.GREENAPI_API_TOKEN) || process.env.TWILIO_ACCOUNT_SID),
+    });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.put("/admin/whatsapp-config", requireAdmin, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const prev = (await loadAppConfig("whatsapp")) || {};
+    const idRaw = String(b.idInstance || "").trim();
+    const tokenRaw = String(b.apiToken || "").trim();
+    const apiUrl = String(b.apiUrl || "").trim();
+    const merchantNumbers = String(b.merchantNumbers || "").trim();
+    const supplierNumbers = String(b.supplierNumbers || "").trim();
+    if (idRaw && !/^[A-Za-z0-9_-]{3,40}$/.test(idRaw)) return res.status(400).json({ error: "Instance ID looks wrong (letters and digits only)." });
+    if (tokenRaw && !/^[A-Za-z0-9_-]{8,200}$/.test(tokenRaw)) return res.status(400).json({ error: "API token looks wrong (letters and digits only)." });
+    if (apiUrl && !/^https:\/\/[A-Za-z0-9.-]+(:\d+)?\/?$/.test(apiUrl)) return res.status(400).json({ error: "API URL must look like https://api.green-api.com" });
+    if (!NUMBER_LIST.test(merchantNumbers) || !NUMBER_LIST.test(supplierNumbers)) return res.status(400).json({ error: "Numbers must use digits, + and commas, e.g. +6591234567, +6598765432." });
+    if (!prev.idInstance && !idRaw) return res.status(400).json({ error: "Enter the Green API instance ID." });
+    if (!prev.apiToken && !tokenRaw) return res.status(400).json({ error: "Enter the Green API token." });
+    const doc = {
+      idInstance: idRaw ? encryptSecret(idRaw) : prev.idInstance,
+      apiToken: tokenRaw ? encryptSecret(tokenRaw) : prev.apiToken,
+      apiUrl,
+      merchantNumbers,
+      supplierNumbers,
+      enabled: b.enabled !== false,
+      hints: { idInstance: idRaw ? hint(idRaw) : (prev.hints || {}).idInstance || "", apiToken: tokenRaw ? hint(tokenRaw) : (prev.hints || {}).apiToken || "" },
+      updatedAt: new Date().toISOString(),
+    };
+    await saveAppConfig("whatsapp", doc);
+    invalidateWhatsapp();
+    res.json({ ok: true, saved: publicWhatsapp(doc) });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.delete("/admin/whatsapp-config", requireAdmin, async (_req, res) => {
+  try { await deleteAppConfig("whatsapp"); invalidateWhatsapp(); res.json({ ok: true }); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Checks the instance is linked, then sends a test message to the merchant number(s).
+app.post("/admin/whatsapp-config/test", requireAdmin, async (req, res) => {
+  try {
+    invalidateWhatsapp();
+    const wa = await whatsappProvider();
+    if (!wa) return res.status(400).json({ error: "WhatsApp isn't set up yet. Save the instance ID and token first." });
+    if (wa.state) {
+      const st = await wa.state();
+      if (st !== "authorized") {
+        return res.status(400).json({ error: `Green API says the instance is "${st}". Open the Green API console and scan the QR code with the WhatsApp you want to send from.` });
+      }
+    }
+    const to = req.body && req.body.to ? splitNumbers(req.body.to) : wa.merchantNumbers;
+    if (!to.length) return res.json({ ok: true, message: "Connected — the WhatsApp instance is authorized. Add a merchant number to receive order messages." });
+    const text = "✅ WFA Asia test message — WhatsApp order notifications are working.";
+    for (const n of to) await (wa.sendRaw ? wa.sendRaw(n, text) : wa.send(n, text));
+    res.json({ ok: true, message: `Test message sent to ${to.join(", ")}.` });
+  } catch (e) { res.status(502).json({ error: `Green API: ${e.message}` }); }
+});
+
 async function notifyOnPayment({ amountCents, metadata }) {
   const total = (amountCents / 100).toFixed(2);
   const { table, customerEmail, items } = metadata || {};
 
   // --- WhatsApp: Green API (preferred) or Twilio ------------------------
-  const wa = whatsappProvider();
+  const wa = await whatsappProvider();
   if (wa) {
     const merchantMsg = `New order paid${table ? ` — Table ${table}` : ""} — $${total}\n${items || ""}`;
     const supplierMsg = `Restock check: ${items || "(no item detail)"}`;
-    for (const to of splitNumbers(process.env.MERCHANT_WHATSAPP_NUMBER)) await wa.send(to, merchantMsg);
-    for (const to of splitNumbers(process.env.SUPPLIER_WHATSAPP_NUMBER)) await wa.send(to, supplierMsg);
+    for (const to of wa.merchantNumbers) await wa.send(to, merchantMsg);
+    for (const to of wa.supplierNumbers) await wa.send(to, supplierMsg);
   } else {
-    console.log("[skipped] WhatsApp not configured (set GREENAPI_ID_INSTANCE + GREENAPI_API_TOKEN, or TWILIO_* env vars)");
+    console.log("[skipped] WhatsApp not configured (Merchant → WhatsApp, or GREENAPI_* / TWILIO_* env vars)");
   }
 
   // --- Email via Resend --------------------------------------------------
